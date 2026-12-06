@@ -17,9 +17,8 @@ class PoseDetector:
         enable_hands=True,
         num_hands=10,
         smoothing_alpha=0.7,
-        max_missing_frames=20
+        max_missing_frames=10,
     ):
-        # Prefer full model for higher accuracy; fall back to lite if not downloaded
         full_model = os.path.join(PROJECT_ROOT, "models", "pose_landmarker_full.task")
         lite_model = os.path.join(PROJECT_ROOT, "models", "pose_landmarker_lite.task")
         pose_model = full_model if os.path.exists(full_model) else lite_model
@@ -35,13 +34,12 @@ class PoseDetector:
             base_options=python.BaseOptions(model_asset_path=pose_model),
             running_mode=vision.RunningMode.VIDEO,
             num_poses=num_poses,
-            min_pose_detection_confidence=0.65,
-            min_pose_presence_confidence=0.65,
-            min_tracking_confidence=0.65
+            min_pose_detection_confidence=0.5,
+            min_pose_presence_confidence=0.5,
+            min_tracking_confidence=0.5,
         )
         self.pose_detector = vision.PoseLandmarker.create_from_options(pose_options)
 
-        # Optional hand detection (ON by default for live demo; can disable during dataset capture)
         self.enable_hands = enable_hands
         self.hand_detector = None
         if enable_hands:
@@ -53,9 +51,9 @@ class PoseDetector:
                 base_options=python.BaseOptions(model_asset_path=hand_model),
                 running_mode=vision.RunningMode.VIDEO,
                 num_hands=num_hands,
-                min_hand_detection_confidence=0.6,
-                min_hand_presence_confidence=0.6,
-                min_tracking_confidence=0.6
+                min_hand_detection_confidence=0.45,
+                min_hand_presence_confidence=0.45,
+                min_tracking_confidence=0.45,
             )
             self.hand_detector = vision.HandLandmarker.create_from_options(hand_options)
 
@@ -64,17 +62,15 @@ class PoseDetector:
             (9, 10), (11, 12), (11, 13), (13, 15), (15, 17), (15, 19), (15, 21),
             (17, 19), (12, 14), (14, 16), (16, 18), (16, 20), (16, 22), (18, 20),
             (11, 23), (12, 24), (23, 24), (23, 25), (24, 26), (25, 27), (26, 28),
-            (27, 29), (28, 30), (29, 31), (30, 32), (27, 31), (28, 32)
+            (27, 29), (28, 30), (29, 31), (30, 32), (27, 31), (28, 32),
         ]
         self.hand_connections = [
             (0, 1), (1, 2), (2, 3), (3, 4), (0, 5), (5, 6), (6, 7), (7, 8),
             (5, 9), (9, 10), (10, 11), (11, 12), (9, 13), (13, 14), (14, 15),
-            (15, 16), (13, 17), (0, 17), (17, 18), (18, 19), (19, 20)
+            (15, 16), (13, 17), (0, 17), (17, 18), (18, 19), (19, 20),
         ]
 
-        # Persistent tracker state: {pid: {"center": (cx, cy), "missing": int, "landmarks": list}}
         self.tracked_people = {}
-        self.next_person_id = 1
         self.smoothing_alpha = smoothing_alpha
         self.max_missing_frames = max_missing_frames
 
@@ -83,12 +79,13 @@ class PoseDetector:
 
     @staticmethod
     def _get_torso_center(pose):
-        cx = (pose[11].x + pose[12].x + pose[23].x + pose[24].x) / 4.0
-        cy = (pose[11].y + pose[12].y + pose[23].y + pose[24].y) / 4.0
+        # Use shoulders (11, 12) so partial-body seated views never jump IDs
+        cx = (pose[11].x + pose[12].x) / 2.0
+        cy = (pose[11].y + pose[12].y) / 2.0
         return cx, cy
 
     def _assign_persistent_ids(self, detected_poses):
-        """Matches detected people to closest previous torso centres and holds IDs across brief flickers."""
+        """Matches people cleanly and keeps a solo user locked as Person 1."""
         if not detected_poses:
             for pid in list(self.tracked_people.keys()):
                 self.tracked_people[pid]["missing"] += 1
@@ -98,12 +95,21 @@ class PoseDetector:
 
         centers = [self._get_torso_center(pose) for pose in detected_poses]
 
+        # If only 1 person is on screen and 1 track exists, keep them on Person 1
+        if len(detected_poses) == 1 and len(self.tracked_people) == 1:
+            existing_pid = next(iter(self.tracked_people))
+            state = self.tracked_people.pop(existing_pid)
+            state["center"] = centers[0]
+            state["missing"] = 0
+            self.tracked_people[1] = state
+            return [(1, detected_poses[0])]
+
         pairs = []
         for pid, state in self.tracked_people.items():
             px, py = state["center"]
             for idx, (cx, cy) in enumerate(centers):
                 dist = math.hypot(cx - px, cy - py)
-                if dist < 0.25:
+                if dist < 0.45:
                     pairs.append((dist, pid, idx))
 
         pairs.sort(key=lambda item: item[0])
@@ -127,12 +133,14 @@ class PoseDetector:
             if idx in matched_indices:
                 pid = matched_indices[idx]
             else:
-                pid = self.next_person_id
-                self.next_person_id += 1
+                used_ids = set(self.tracked_people.keys())
+                pid = 1
+                while pid in used_ids:
+                    pid += 1
                 self.tracked_people[pid] = {
                     "center": centers[idx],
                     "missing": 0,
-                    "landmarks": None
+                    "landmarks": None,
                 }
 
             self.tracked_people[pid]["center"] = centers[idx]
@@ -142,7 +150,6 @@ class PoseDetector:
         return assigned
 
     def _smooth_landmarks(self, pid, raw_landmarks):
-        """Applies light exponential smoothing to reduce micro-jitter without lagging fast actions."""
         prev = self.tracked_people[pid].get("landmarks")
         if prev is None:
             smoothed = raw_landmarks
@@ -154,19 +161,18 @@ class PoseDetector:
                     "x": round(a * cur["x"] + (1 - a) * old["x"], 4),
                     "y": round(a * cur["y"] + (1 - a) * old["y"], 4),
                     "z": round(a * cur["z"] + (1 - a) * old["z"], 4),
-                    "visibility": cur["visibility"]
+                    "visibility": cur["visibility"],
                 })
 
         self.tracked_people[pid]["landmarks"] = smoothed
         return smoothed
 
     @staticmethod
-    def _joint_visible(landmarks, idx, threshold=0.5):
+    def _joint_visible(landmarks, idx, threshold=0.45):
         p = landmarks[idx]
         return p["visibility"] >= threshold and 0.0 <= p["x"] <= 1.0 and 0.0 <= p["y"] <= 1.0
 
-    def _is_full_body_visible(self, landmarks, threshold=0.5):
-        """Checks for torso plus at least one visible leg (knee + ankle) so side-profile motion works."""
+    def _is_full_body_visible(self, landmarks, threshold=0.45):
         shoulder_ok = self._joint_visible(landmarks, 11, threshold) or self._joint_visible(landmarks, 12, threshold)
         hip_ok = self._joint_visible(landmarks, 23, threshold) or self._joint_visible(landmarks, 24, threshold)
         left_leg_ok = self._joint_visible(landmarks, 25, threshold) and self._joint_visible(landmarks, 27, threshold)
@@ -174,8 +180,7 @@ class PoseDetector:
 
         return shoulder_ok and hip_ok and (left_leg_ok or right_leg_ok)
 
-    def _draw_clean_skeleton(self, frame, landmarks, vis_threshold=0.5):
-        """Draws only confident, in-frame joints and connections."""
+    def _draw_clean_skeleton(self, frame, landmarks, vis_threshold=0.4):
         h, w, _ = frame.shape
         pixels = []
 
@@ -216,7 +221,7 @@ class PoseDetector:
                     "x": round(point.x, 4),
                     "y": round(point.y, 4),
                     "z": round(point.z, 4),
-                    "visibility": round(getattr(point, "visibility", 0.0), 4)
+                    "visibility": round(getattr(point, "visibility", 0.0), 4),
                 }
                 for point in raw_pose
             ]
@@ -229,7 +234,7 @@ class PoseDetector:
             people_data.append({
                 "person_id": person_id,
                 "full_body_visible": full_body,
-                "landmarks": landmarks
+                "landmarks": landmarks,
             })
 
             nose = landmarks[0]
@@ -262,7 +267,7 @@ class PoseDetector:
                     hands_data.append({
                         "hand_id": hand_id + 1,
                         "handedness": handedness,
-                        "landmarks": hand_points
+                        "landmarks": hand_points,
                     })
 
         now = time.monotonic()
@@ -277,7 +282,7 @@ class PoseDetector:
         return frame, {
             "timestamp_ms": timestamp_ms,
             "people": people_data,
-            "hands": hands_data
+            "hands": hands_data,
         }
 
     def close(self):
